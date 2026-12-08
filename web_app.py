@@ -15,7 +15,7 @@ from bot_manager import bot_manager
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="Shahed Monitor & TG Control Panel", version="2.0.0")
+app = FastAPI(title="Shahed Monitor & TG Control Panel", version="2.1.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -163,7 +163,11 @@ async def scan_now():
 @app.post("/api/alerts/test", dependencies=[Depends(verify_token)])
 async def test_alert():
     settings = await db.get_all_settings()
-    region = settings.get("alert_region", "Сарненський район").split(",")[0].strip()
+    region = settings.get("alert_region", "Вся Україна")
+    if region.lower() in ("", "вся україна", "all", "*"):
+        region = "Рівненська область"
+    else:
+        region = region.split(",")[0].strip()
     msg = settings.get("alert_start_template", "").replace(
         "{region}", html.escape(region)
     )
@@ -200,8 +204,18 @@ async def send_manual_post(payload: ManualPostRequest):
         msg_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         await db.mark_hash_posted(msg_hash, "web_manual", text)
         ttl_min = int(settings.get("map_ttl_minutes", 25))
+        heading, drone_type = mon.extract_heading_and_type(text)
         for loc_name, lat, lng in mon.extract_map_targets(text):
-            await db.add_map_target(loc_name, lat, lng, text, "manual", ttl_min)
+            await db.add_map_target(
+                loc_name,
+                lat,
+                lng,
+                text,
+                "manual",
+                ttl_min,
+                heading=heading,
+                drone_type=drone_type,
+            )
         await db.add_log("SUCCESS", "web", "Ручний пост опубліковано в ТГК")
         return {"ok": True}
     except Exception as exc:
@@ -294,7 +308,17 @@ async def webhook_ingest(payload: WebhookIngestRequest):
     )
     await db.mark_hash_posted(msg_hash, payload.source, cleaned)
     ttl_min = int(settings.get("map_ttl_minutes", 25))
+    heading, drone_type = mon.extract_heading_and_type(cleaned)
     for loc_name, lat, lng in mon.extract_map_targets(cleaned):
-        await db.add_map_target(loc_name, lat, lng, cleaned, payload.source, ttl_min)
+        await db.add_map_target(
+            loc_name,
+            lat,
+            lng,
+            cleaned,
+            payload.source,
+            ttl_min,
+            heading=heading,
+            drone_type=drone_type,
+        )
     await db.add_log("SUCCESS", "webhook", f"Опубліковано через webhook ({payload.source})")
     return {"ok": True}
