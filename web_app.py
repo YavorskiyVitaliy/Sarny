@@ -1,4 +1,5 @@
 import hashlib
+import html
 from pathlib import Path
 from typing import List, Optional
 
@@ -8,19 +9,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import database as db
+import monitor as mon
 from bot_manager import bot_manager
-from monitor import (
-    clean_post_text,
-    format_channel_post,
-    matches_filters,
-    publish_text_to_channel,
-    scan_recent_posts,
-)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="Shahed Monitor & TG Control Panel", version="1.1.0")
+app = FastAPI(title="Shahed Monitor & TG Control Panel", version="2.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -52,6 +47,11 @@ class SettingsUpdate(BaseModel):
     post_prefix: Optional[str] = None
     post_suffix: Optional[str] = None
     parse_mode: Optional[str] = None
+    alerts_enabled: Optional[bool] = None
+    alert_region: Optional[str] = None
+    alert_start_template: Optional[str] = None
+    alert_end_template: Optional[str] = None
+    map_ttl_minutes: Optional[int] = None
 
 
 class AllowedUserRequest(BaseModel):
@@ -104,6 +104,7 @@ async def get_dashboard():
     logs = await db.get_logs(40)
     sources = await db.list_sources()
     allowed_users = await db.list_allowed_users()
+    map_targets = await db.get_active_map_targets()
 
     masked_bot = ""
     if settings["bot_token"]:
@@ -122,6 +123,8 @@ async def get_dashboard():
         "sources": sources,
         "allowed_users": allowed_users,
         "recent_posts": recent_posts,
+        "map_targets": map_targets,
+        "alert_states": mon.CURRENT_ALERT_STATES,
         "logs": logs,
     }
 
@@ -151,8 +154,25 @@ async def restart_bot():
 @app.post("/api/sources/scan", dependencies=[Depends(verify_token)])
 async def scan_now():
     try:
-        count = await scan_recent_posts(bot_manager.get_bot, count=3)
+        count = await mon.scan_recent_posts(bot_manager.get_bot, count=3)
         return {"ok": True, "published": count}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/alerts/test", dependencies=[Depends(verify_token)])
+async def test_alert():
+    settings = await db.get_all_settings()
+    region = settings.get("alert_region", "Сарненський район").split(",")[0].strip()
+    msg = settings.get("alert_start_template", "").replace(
+        "{region}", html.escape(region)
+    )
+    try:
+        await mon.publish_text_to_channel(
+            bot_manager.get_bot(), settings["target_channel"], msg, "HTML"
+        )
+        await db.add_log("SUCCESS", "alert", f"Тест тривоги ({region}) надіслано")
+        return {"ok": True}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -164,14 +184,14 @@ async def send_manual_post(payload: ManualPostRequest):
         raise HTTPException(status_code=400, detail="Текст не може бути порожнім")
     settings = await db.get_all_settings()
     final_text = (
-        format_channel_post(
+        mon.format_channel_post(
             text, settings["post_prefix"], settings["post_suffix"], settings["parse_mode"]
         )
         if payload.use_template
         else text
     )
     try:
-        await publish_text_to_channel(
+        await mon.publish_text_to_channel(
             bot_manager.get_bot(),
             settings["target_channel"],
             final_text,
@@ -179,6 +199,9 @@ async def send_manual_post(payload: ManualPostRequest):
         )
         msg_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         await db.mark_hash_posted(msg_hash, "web_manual", text)
+        ttl_min = int(settings.get("map_ttl_minutes", 25))
+        for loc_name, lat, lng in mon.extract_map_targets(text):
+            await db.add_map_target(loc_name, lat, lng, text, "manual", ttl_min)
         await db.add_log("SUCCESS", "web", "Ручний пост опубліковано в ТГК")
         return {"ok": True}
     except Exception as exc:
@@ -243,7 +266,7 @@ async def remove_src(source_id: int):
 @app.post("/api/webhook/ingest", dependencies=[Depends(verify_token)])
 async def webhook_ingest(payload: WebhookIngestRequest):
     settings = await db.get_all_settings()
-    cleaned = clean_post_text(
+    cleaned = mon.clean_post_text(
         payload.text,
         strip_links=settings["strip_links"],
         strip_mentions=settings["strip_mentions"],
@@ -251,7 +274,7 @@ async def webhook_ingest(payload: WebhookIngestRequest):
     if not cleaned:
         return {"ok": False, "reason": "empty_after_clean"}
     if not payload.bypass_filters:
-        matched, reason = matches_filters(
+        matched, reason = mon.matches_filters(
             cleaned, settings["keywords"], settings["stop_words"]
         )
         if not matched:
@@ -260,15 +283,18 @@ async def webhook_ingest(payload: WebhookIngestRequest):
     if await db.is_hash_posted(msg_hash):
         return {"ok": False, "reason": "duplicate"}
 
-    formatted = format_channel_post(
+    formatted = mon.format_channel_post(
         cleaned, settings["post_prefix"], settings["post_suffix"], settings["parse_mode"]
     )
-    await publish_text_to_channel(
+    await mon.publish_text_to_channel(
         bot_manager.get_bot(),
         settings["target_channel"],
         formatted,
         settings["parse_mode"],
     )
     await db.mark_hash_posted(msg_hash, payload.source, cleaned)
+    ttl_min = int(settings.get("map_ttl_minutes", 25))
+    for loc_name, lat, lng in mon.extract_map_targets(cleaned):
+        await db.add_map_target(loc_name, lat, lng, cleaned, payload.source, ttl_min)
     await db.add_log("SUCCESS", "webhook", f"Опубліковано через webhook ({payload.source})")
     return {"ok": True}
