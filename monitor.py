@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import html
-import os
 import re
 from typing import Any, Dict, List, Set, Tuple
 
@@ -222,7 +221,7 @@ async def publish_text_to_channel(
         raise RuntimeError("Не вказано TARGET_CHANNEL")
     await bot.send_message(
         chat_id=target_channel,
-        text=text,
+        text=text[:4090],
         parse_mode=parse_mode if parse_mode in ("HTML", "Markdown") else None,
         disable_web_page_preview=True,
     )
@@ -263,6 +262,9 @@ async def check_air_alerts(
             return prev_states, initialized
 
         new_states: Dict[str, bool] = {}
+        started_regions: List[str] = []
+        ended_regions: List[str] = []
+
         for region_name, info in states.items():
             if not all_ukraine and region_name.lower() not in wanted_lower:
                 continue
@@ -270,21 +272,32 @@ async def check_air_alerts(
             old_active = prev_states.get(region_name)
 
             if initialized and old_active is not None and is_active != old_active:
-                tpl = (
-                    settings.get("alert_start_template", "")
-                    if is_active
-                    else settings.get("alert_end_template", "")
-                )
-                msg = tpl.replace("{region}", html.escape(region_name))
-                await publish_text_to_channel(bot, target_channel, msg, "HTML")
-                await db.add_log(
-                    "SUCCESS",
-                    "alert",
-                    f"{'Тривога' if is_active else 'Відбій'} ({region_name}) -> {target_channel}",
-                )
-                await asyncio.sleep(0.35)
+                if is_active:
+                    started_regions.append(region_name)
+                else:
+                    ended_regions.append(region_name)
 
             new_states[region_name] = is_active
+
+        if started_regions:
+            joined = ", ".join(started_regions)
+            msg = settings.get("alert_start_template", "").replace(
+                "{region}", html.escape(joined)
+            )
+            await publish_text_to_channel(bot, target_channel, msg, "HTML")
+            await db.add_log(
+                "SUCCESS", "alert", f"Тривога ({joined}) -> {target_channel}"
+            )
+
+        if ended_regions:
+            joined = ", ".join(ended_regions)
+            msg = settings.get("alert_end_template", "").replace(
+                "{region}", html.escape(joined)
+            )
+            await publish_text_to_channel(bot, target_channel, msg, "HTML")
+            await db.add_log(
+                "SUCCESS", "alert", f"Відбій ({joined}) -> {target_channel}"
+            )
 
         if not initialized:
             active_cnt = sum(1 for v in new_states.values() if v)
@@ -301,14 +314,12 @@ async def check_air_alerts(
         return prev_states, initialized
 
 
-async def _process_posts(
-    bot,
+async def _collect_matching_posts(
     settings: Dict[str, Any],
     username: str,
     posts: List[Tuple[int, str]],
-) -> int:
-    published_count = 0
-    target_channel = settings["target_channel"].strip()
+) -> List[str]:
+    collected: List[str] = []
     ttl_min = int(settings.get("map_ttl_minutes", 25))
 
     for _post_id, raw_text in posts:
@@ -320,7 +331,7 @@ async def _process_posts(
         if not cleaned:
             continue
 
-        matched, reason = matches_filters(
+        matched, _reason = matches_filters(
             cleaned, settings["keywords"], settings["stop_words"]
         )
         if not matched:
@@ -330,17 +341,7 @@ async def _process_posts(
         if await db.is_hash_posted(msg_hash):
             continue
 
-        formatted = format_channel_post(
-            cleaned,
-            settings["post_prefix"],
-            settings["post_suffix"],
-            settings["parse_mode"],
-        )
-        await publish_text_to_channel(
-            bot, target_channel, formatted, settings["parse_mode"]
-        )
         await db.mark_hash_posted(msg_hash, f"@{username}", cleaned)
-
         heading, drone_type = extract_heading_and_type(cleaned)
         for loc_name, lat, lng in extract_map_targets(cleaned):
             await db.add_map_target(
@@ -353,14 +354,37 @@ async def _process_posts(
                 heading=heading,
                 drone_type=drone_type,
             )
+        collected.append(cleaned)
 
-        await db.add_log(
-            "SUCCESS",
-            "publish",
-            f"Опубліковано з @{username} (збіг: {reason}) -> {target_channel}",
-        )
-        published_count += 1
-    return published_count
+    return collected
+
+
+async def _publish_batch(
+    bot, settings: Dict[str, Any], items: List[str], label: str
+) -> int:
+    if not items:
+        return 0
+    target_channel = settings["target_channel"].strip()
+    parse_mode = settings["parse_mode"]
+
+    if len(items) == 1:
+        combined_body = items[0]
+    else:
+        combined_body = "\n\n".join(f"• {item}" for item in items)
+
+    formatted = format_channel_post(
+        combined_body,
+        settings["post_prefix"],
+        settings["post_suffix"],
+        parse_mode,
+    )
+    await publish_text_to_channel(bot, target_channel, formatted, parse_mode)
+    await db.add_log(
+        "SUCCESS",
+        "publish",
+        f"Опубліковано 1 зведеним постом ({len(items)} подій, {label}) -> {target_channel}",
+    )
+    return len(items)
 
 
 async def scan_recent_posts(get_bot_fn, count: int = 3) -> int:
@@ -371,7 +395,9 @@ async def scan_recent_posts(get_bot_fn, count: int = 3) -> int:
         raise RuntimeError("Не підключено бота або не вказано TARGET_CHANNEL")
 
     sources = [s for s in await db.list_sources() if s["is_active"]]
-    total_published = 0
+    batch_items: List[str] = []
+    used_sources: List[str] = []
+
     async with aiohttp.ClientSession() as session:
         for src in sources:
             username = src["channel_username"]
@@ -379,10 +405,16 @@ async def scan_recent_posts(get_bot_fn, count: int = 3) -> int:
             if not posts:
                 continue
             await db.update_source_last_post(src["id"], posts[-1][0])
-            total_published += await _process_posts(
-                bot, settings, username, posts[-count:]
+            matched = await _collect_matching_posts(
+                settings, username, posts[-count:]
             )
-    return total_published
+            if matched:
+                batch_items.extend(matched)
+                used_sources.append(f"@{username}")
+
+    return await _publish_batch(
+        bot, settings, batch_items, ", ".join(used_sources) or "ручне сканування"
+    )
 
 
 async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
@@ -413,6 +445,9 @@ async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
                 sources = await db.list_sources()
                 active_sources = [s for s in sources if s["is_active"]]
 
+                batch_items: List[str] = []
+                used_sources: List[str] = []
+
                 for src in active_sources:
                     if stop_event.is_set():
                         break
@@ -426,7 +461,12 @@ async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
                         if last_id == 0:
                             newest_id = posts[-1][0]
                             await db.update_source_last_post(src["id"], newest_id)
-                            await _process_posts(bot, settings, username, posts[-1:])
+                            matched = await _collect_matching_posts(
+                                settings, username, posts[-1:]
+                            )
+                            if matched:
+                                batch_items.extend(matched)
+                                used_sources.append(f"@{username}")
                             await db.add_log(
                                 "INFO",
                                 "monitor",
@@ -437,13 +477,23 @@ async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
                         new_posts = [p for p in posts if p[0] > last_id]
                         if new_posts:
                             await db.update_source_last_post(src["id"], new_posts[-1][0])
-                            await _process_posts(bot, settings, username, new_posts)
+                            matched = await _collect_matching_posts(
+                                settings, username, new_posts
+                            )
+                            if matched:
+                                batch_items.extend(matched)
+                                used_sources.append(f"@{username}")
                     except Exception as exc:
                         await db.add_log(
                             "WARN",
                             "monitor",
                             f"Помилка читання @{username}: {exc}",
                         )
+
+                if batch_items:
+                    await _publish_batch(
+                        bot, settings, batch_items, ", ".join(used_sources)
+                    )
 
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=interval)
