@@ -1,7 +1,7 @@
 import json
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     ),
     "alert_start_template": "🔴 <b>ПОВІТРЯНА ТРИВОГА!</b>\n📍 <b>{region}</b>\n\nПросимо негайно пройти в укриття!",
     "alert_end_template": "🟢 <b>ВІДБІЙ ПОВІТРЯНОЇ ТРИВОГИ</b>\n📍 <b>{region}</b>",
+    "map_ttl_minutes": "25",
 }
 
 
@@ -99,6 +100,20 @@ async def init_db() -> None:
                 source TEXT NOT NULL,
                 preview TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS map_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                location_name TEXT NOT NULL,
+                lat REAL NOT NULL,
+                lng REAL NOT NULL,
+                text TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
             )
             """
         )
@@ -160,6 +175,7 @@ async def get_all_settings() -> Dict[str, Any]:
         "alert_end_template": data.get(
             "alert_end_template", DEFAULT_SETTINGS["alert_end_template"]
         ),
+        "map_ttl_minutes": int(data.get("map_ttl_minutes", "25")),
     }
 
 
@@ -333,6 +349,51 @@ async def get_recent_posts(limit: int = 15) -> List[Dict[str, Any]]:
         async with db.execute(
             "SELECT msg_hash, source, preview, created_at FROM posted_hashes ORDER BY created_at DESC LIMIT ?",
             (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def add_map_target(
+    location_name: str,
+    lat: float,
+    lng: float,
+    text: str,
+    source: str,
+    ttl_minutes: int = 25,
+) -> None:
+    now_dt = datetime.now()
+    exp_dt = now_dt + timedelta(minutes=max(5, ttl_minutes))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM map_targets WHERE location_name = ?", (location_name,)
+        )
+        await db.execute(
+            """
+            INSERT INTO map_targets (location_name, lat, lng, text, source, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                location_name,
+                lat,
+                lng,
+                text[:220],
+                source,
+                now_dt.isoformat(timespec="seconds"),
+                exp_dt.isoformat(timespec="seconds"),
+            ),
+        )
+        await db.commit()
+
+
+async def get_active_map_targets() -> List[Dict[str, Any]]:
+    now_str = datetime.now().isoformat(timespec="seconds")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM map_targets WHERE expires_at <= ?", (now_str,))
+        await db.commit()
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT id, location_name, lat, lng, text, source, created_at, expires_at FROM map_targets ORDER BY id DESC LIMIT 30"
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
