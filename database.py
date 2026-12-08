@@ -50,6 +50,12 @@ DEFAULT_SETTINGS = {
     "post_prefix": "⚠️ <b>УВАГА! МОНІТОРИНГ БПЛА</b>\n\n",
     "post_suffix": "\n\n📡 <i>Оперативне інформування</i>",
     "parse_mode": "HTML",
+    "alerts_enabled": "true",
+    "alert_region": os.getenv(
+        "ALERT_REGION", "Сарненський район, Рівненський район, Житомирська область"
+    ),
+    "alert_start_template": "🔴 <b>ПОВІТРЯНА ТРИВОГА!</b>\n📍 <b>{region}</b>\n\nПросимо негайно пройти в укриття!",
+    "alert_end_template": "🟢 <b>ВІДБІЙ ПОВІТРЯНОЇ ТРИВОГИ</b>\n📍 <b>{region}</b>",
 }
 
 
@@ -143,6 +149,17 @@ async def get_all_settings() -> Dict[str, Any]:
         "post_prefix": data.get("post_prefix", ""),
         "post_suffix": data.get("post_suffix", ""),
         "parse_mode": data.get("parse_mode", "HTML"),
+        "alerts_enabled": data.get("alerts_enabled", "true") == "true",
+        "alert_region": data.get(
+            "alert_region",
+            "Сарненський район, Рівненський район, Житомирська область",
+        ),
+        "alert_start_template": data.get(
+            "alert_start_template", DEFAULT_SETTINGS["alert_start_template"]
+        ),
+        "alert_end_template": data.get(
+            "alert_end_template", DEFAULT_SETTINGS["alert_end_template"]
+        ),
     }
 
 
