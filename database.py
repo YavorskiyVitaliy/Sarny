@@ -51,9 +51,7 @@ DEFAULT_SETTINGS = {
     "post_suffix": "\n\n📡 <i>Оперативне інформування</i>",
     "parse_mode": "HTML",
     "alerts_enabled": "true",
-    "alert_region": os.getenv(
-        "ALERT_REGION", "Сарненський район, Рівненський район, Житомирська область"
-    ),
+    "alert_region": os.getenv("ALERT_REGION", "Вся Україна"),
     "alert_start_template": "🔴 <b>ПОВІТРЯНА ТРИВОГА!</b>\n📍 <b>{region}</b>\n\nПросимо негайно пройти в укриття!",
     "alert_end_template": "🟢 <b>ВІДБІЙ ПОВІТРЯНОЇ ТРИВОГИ</b>\n📍 <b>{region}</b>",
     "map_ttl_minutes": "25",
@@ -110,6 +108,8 @@ async def init_db() -> None:
                 location_name TEXT NOT NULL,
                 lat REAL NOT NULL,
                 lng REAL NOT NULL,
+                heading INTEGER NOT NULL DEFAULT 270,
+                drone_type TEXT NOT NULL DEFAULT 'БпЛА Shahed',
                 text TEXT NOT NULL,
                 source TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -117,6 +117,15 @@ async def init_db() -> None:
             )
             """
         )
+        for col_sql in (
+            "ALTER TABLE map_targets ADD COLUMN heading INTEGER NOT NULL DEFAULT 270",
+            "ALTER TABLE map_targets ADD COLUMN drone_type TEXT NOT NULL DEFAULT 'БпЛА Shahed'",
+        ):
+            try:
+                await db.execute(col_sql)
+            except Exception:
+                pass
+
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS logs (
@@ -165,10 +174,7 @@ async def get_all_settings() -> Dict[str, Any]:
         "post_suffix": data.get("post_suffix", ""),
         "parse_mode": data.get("parse_mode", "HTML"),
         "alerts_enabled": data.get("alerts_enabled", "true") == "true",
-        "alert_region": data.get(
-            "alert_region",
-            "Сарненський район, Рівненський район, Житомирська область",
-        ),
+        "alert_region": data.get("alert_region", "Вся Україна"),
         "alert_start_template": data.get(
             "alert_start_template", DEFAULT_SETTINGS["alert_start_template"]
         ),
@@ -361,6 +367,8 @@ async def add_map_target(
     text: str,
     source: str,
     ttl_minutes: int = 25,
+    heading: int = 270,
+    drone_type: str = "БпЛА Shahed",
 ) -> None:
     now_dt = datetime.now()
     exp_dt = now_dt + timedelta(minutes=max(5, ttl_minutes))
@@ -370,13 +378,15 @@ async def add_map_target(
         )
         await db.execute(
             """
-            INSERT INTO map_targets (location_name, lat, lng, text, source, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO map_targets (location_name, lat, lng, heading, drone_type, text, source, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 location_name,
                 lat,
                 lng,
+                heading,
+                drone_type,
                 text[:220],
                 source,
                 now_dt.isoformat(timespec="seconds"),
@@ -393,7 +403,7 @@ async def get_active_map_targets() -> List[Dict[str, Any]]:
         await db.commit()
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT id, location_name, lat, lng, text, source, created_at, expires_at FROM map_targets ORDER BY id DESC LIMIT 30"
+            "SELECT id, location_name, lat, lng, heading, drone_type, text, source, created_at, expires_at FROM map_targets ORDER BY id DESC LIMIT 35"
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
