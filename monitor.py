@@ -10,6 +10,57 @@ from bs4 import BeautifulSoup
 
 import database as db
 
+CURRENT_ALERT_STATES: Dict[str, bool] = {}
+
+UKRAINE_LOCATIONS: List[Tuple[str, str, float, float]] = [
+    ("Сарни / Сарненський р-н", r"сарн\w*", 51.336, 26.605),
+    ("Рівне / Рівненщина", r"рівн\w*", 50.619, 26.251),
+    ("Вараш", r"вараш\w*|кузнецовськ\w*", 51.344, 25.850),
+    ("Дубно", r"дубн\w*", 50.417, 25.735),
+    ("Житомир / Житомирщина", r"житомир\w*", 50.254, 28.658),
+    ("Коростень", r"коростен\w*", 50.951, 28.646),
+    ("Звягель", r"звягел\w*|новоград-волинськ\w*", 50.592, 27.619),
+    ("Іршанськ", r"іршанськ\w*", 50.751, 28.723),
+    ("Луцьк / Волинь", r"луцьк\w*|волин\w*", 50.747, 25.325),
+    ("Ковель", r"ковел\w*", 51.213, 24.713),
+    ("Старокостянтинів", r"старокостянтин\w*", 49.756, 27.221),
+    ("Хмельницький", r"хмельницьк\w*", 49.422, 26.987),
+    ("Київ", r"київ\w*|києв\w*", 50.450, 30.523),
+    ("Біла Церква", r"біла церкв\w*|білої церкв\w*", 49.796, 30.116),
+    ("Вінниця / Вінниччина", r"вінниц\w*|вінничч\w*", 49.233, 28.468),
+    ("Львів / Львівщина", r"львів\w*", 49.839, 24.029),
+    ("Тернопіль", r"тернопіл\w*|тернопіль\w*", 49.553, 25.594),
+    ("Івано-Франківськ", r"франківськ\w*", 48.922, 24.711),
+    ("Чернівці", r"чернівц\w*", 48.292, 25.935),
+    ("Чернігів / Чернігівщина", r"чернігів\w*", 51.498, 31.289),
+    ("Ніжин", r"ніжин\w*", 51.045, 31.886),
+    ("Суми / Сумщина", r"сум\w*", 50.907, 34.798),
+    ("Полтава / Полтавщина", r"полтав\w*", 49.588, 34.551),
+    ("Кременчук", r"кременчу\w*", 49.065, 33.410),
+    ("Черкаси / Черкащина", r"черкас\w*", 49.444, 32.059),
+    ("Умань", r"уман\w*", 48.748, 30.221),
+    ("Кропивницький", r"кропивниц\w*|кіровоград\w*", 48.507, 32.262),
+    ("Дніпро / Дніпропетровщина", r"дніпр\w*", 48.464, 35.046),
+    ("Кривий Ріг", r"кривий ріг|криворіз\w*", 47.910, 33.391),
+    ("Харків / Харківщина", r"харк\w*", 49.993, 36.230),
+    ("Запоріжжя", r"запоріж\w*", 47.838, 35.139),
+    ("Миколаїв / Миколаївщина", r"миколаїв\w*", 46.975, 31.994),
+    ("Одеса / Одещина", r"одес\w*", 46.482, 30.723),
+    ("Херсон", r"херсон\w*", 46.635, 32.616),
+]
+
+
+def extract_map_targets(text: str) -> List[Tuple[str, float, float]]:
+    low = text.lower()
+    found: List[Tuple[str, float, float]] = []
+    seen_names: Set[str] = set()
+    for name, pattern, lat, lng in UKRAINE_LOCATIONS:
+        if re.search(rf"\b{pattern}", low):
+            if name not in seen_names:
+                seen_names.add(name)
+                found.append((name, lat, lng))
+    return found
+
 
 def clean_post_text(
     raw_text: str, strip_links: bool = True, strip_mentions: bool = True
@@ -129,6 +180,23 @@ def _parse_wanted_regions(region_cfg: str) -> List[str]:
     return [r.strip() for r in region_cfg.split(",") if r.strip()]
 
 
+def _district_matches_text(district_name: str, text_lower: str) -> bool:
+    low = district_name.lower()
+    if low in text_lower:
+        return True
+    if "сарнен" in low:
+        return "сарненськ" in text_lower
+    if "рівнен" in low and "район" in low:
+        return "рівненськ" in text_lower and "район" in text_lower
+    if "вараськ" in low:
+        return "вараськ" in text_lower
+    if "дубен" in low:
+        return "дубенськ" in text_lower
+    first_word = low.split()[0]
+    stem = first_word[:-2] if len(first_word) > 6 else first_word
+    return stem in text_lower and ("район" in text_lower if "район" in low else True)
+
+
 async def check_air_alerts(
     session: aiohttp.ClientSession,
     bot,
@@ -137,6 +205,7 @@ async def check_air_alerts(
     initialized: bool,
     last_air_alert_post_id: int,
 ) -> Tuple[Dict[str, bool], bool, int]:
+    global CURRENT_ALERT_STATES
     if not settings.get("alerts_enabled", True):
         return prev_states, initialized, last_air_alert_post_id
 
@@ -154,38 +223,36 @@ async def check_air_alerts(
         try:
             url = f"https://api.alerts.in.ua/v1/alerts/active.json?token={alerts_token}"
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status != 200:
-                    return prev_states, initialized, last_air_alert_post_id
-                data = await resp.json(content_type=None)
-
-            active_titles: Set[str] = {
-                a.get("location_title", "").strip().lower()
-                for a in data.get("alerts", [])
-                if a.get("location_title")
-            }
-            new_states: Dict[str, bool] = {}
-            for r in wanted_list:
-                is_active = r.lower() in active_titles
-                old_active = prev_states.get(r)
-                if initialized and old_active is not None and is_active != old_active:
-                    tpl = (
-                        settings.get("alert_start_template", "")
-                        if is_active
-                        else settings.get("alert_end_template", "")
-                    )
-                    msg = tpl.replace("{region}", html.escape(r))
-                    await publish_text_to_channel(bot, target_channel, msg, "HTML")
-                    await db.add_log(
-                        "SUCCESS",
-                        "alert",
-                        f"{'Тривога' if is_active else 'Відбій'} ({r}) -> {target_channel}",
-                    )
-                    await asyncio.sleep(0.35)
-                new_states[r] = is_active
-            return new_states, True, last_air_alert_post_id
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    active_titles: Set[str] = {
+                        a.get("location_title", "").strip().lower()
+                        for a in data.get("alerts", [])
+                        if a.get("location_title")
+                    }
+                    new_states: Dict[str, bool] = {}
+                    for r in wanted_list:
+                        is_active = r.lower() in active_titles
+                        old_active = prev_states.get(r)
+                        if initialized and old_active is not None and is_active != old_active:
+                            tpl = (
+                                settings.get("alert_start_template", "")
+                                if is_active
+                                else settings.get("alert_end_template", "")
+                            )
+                            msg = tpl.replace("{region}", html.escape(r))
+                            await publish_text_to_channel(bot, target_channel, msg, "HTML")
+                            await db.add_log(
+                                "SUCCESS",
+                                "alert",
+                                f"{'Тривога' if is_active else 'Відбій'} ({r}) -> {target_channel}",
+                            )
+                            await asyncio.sleep(0.35)
+                        new_states[r] = is_active
+                    CURRENT_ALERT_STATES = dict(new_states)
+                    return new_states, True, last_air_alert_post_id
         except Exception as exc:
             await db.add_log("WARN", "alert", f"Помилка alerts.in.ua API: {exc}")
-            return prev_states, initialized, last_air_alert_post_id
 
     new_states = dict(prev_states)
     try:
@@ -225,6 +292,8 @@ async def check_air_alerts(
             if posts:
                 if last_air_alert_post_id == 0:
                     last_air_alert_post_id = posts[-1][0]
+                    for dist in district_targets:
+                        new_states.setdefault(dist, False)
                 else:
                     for post_id, text in posts:
                         if post_id <= last_air_alert_post_id:
@@ -232,11 +301,12 @@ async def check_air_alerts(
                         last_air_alert_post_id = post_id
                         low = text.lower()
                         for dist in district_targets:
-                            if dist.lower() not in low:
+                            if not _district_matches_text(dist, low):
                                 continue
                             is_end = "відбій" in low
-                            is_start = "повітряна тривога" in low and not is_end
+                            is_start = ("повітряна тривога" in low or "тривога" in low) and not is_end
                             if is_start or is_end:
+                                new_states[dist] = is_start
                                 tpl = (
                                     settings.get("alert_start_template", "")
                                     if is_start
@@ -255,6 +325,7 @@ async def check_air_alerts(
         except Exception as exc:
             await db.add_log("WARN", "alert", f"Помилка перевірки районів: {exc}")
 
+    CURRENT_ALERT_STATES = dict(new_states)
     return new_states, True, last_air_alert_post_id
 
 
@@ -266,6 +337,8 @@ async def _process_posts(
 ) -> int:
     published_count = 0
     target_channel = settings["target_channel"].strip()
+    ttl_min = int(settings.get("map_ttl_minutes", 25))
+
     for _post_id, raw_text in posts:
         cleaned = clean_post_text(
             raw_text,
@@ -295,6 +368,12 @@ async def _process_posts(
             bot, target_channel, formatted, settings["parse_mode"]
         )
         await db.mark_hash_posted(msg_hash, f"@{username}", cleaned)
+
+        for loc_name, lat, lng in extract_map_targets(cleaned):
+            await db.add_map_target(
+                loc_name, lat, lng, cleaned, f"@{username}", ttl_min
+            )
+
         await db.add_log(
             "SUCCESS",
             "publish",
