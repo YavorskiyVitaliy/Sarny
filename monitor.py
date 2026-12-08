@@ -122,10 +122,23 @@ def clean_post_text(
         text = re.sub(r"t\.me/\S+", "", text)
     if strip_mentions:
         text = re.sub(r"@[A-Za-z0-9_]{3,}", "", text)
-    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
+
+    promo_line_re = re.compile(
+        r"^[\W_]*(?:підписатис\w*|підпишис\w*|подписаться|подпишись|приєднатис\w*|надіслати новину|запропонувати новину)[\W_]*$",
+        re.IGNORECASE,
+    )
+    promo_inline_re = re.compile(
+        r"(?:➡️|👉|📲|📢|🔗|✅)?\s*(?:підписатися|підпишись|подписаться|подпишись)\b",
+        re.IGNORECASE,
+    )
+
     cleaned_lines: List[str] = []
     empty_streak = 0
-    for line in lines:
+    for raw_line in text.splitlines():
+        line = promo_inline_re.sub("", raw_line)
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if promo_line_re.match(line):
+            continue
         if not line:
             empty_streak += 1
             if empty_streak <= 1:
