@@ -13,6 +13,11 @@ from monitor import monitor_loop
 from web_app import app
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok", "bot": bot_manager.status}
+
+
 @asynccontextmanager
 async def lifespan(_app):
     await db.init_db()
@@ -20,7 +25,6 @@ async def lifespan(_app):
     print("=" * 60)
     print("🛰  SHAHED MONITOR BOT & CONTROL PANEL")
     print(f"🔐 Токен для входу в панель: {web_token}")
-    print(f"🌐 Панель керування: http://localhost:{os.getenv('WEB_PORT', '8080')}")
     print("=" * 60)
 
     await bot_manager.start()
@@ -44,5 +48,5 @@ app.router.lifespan_context = lifespan
 
 if __name__ == "__main__":
     host = os.getenv("WEB_HOST", "0.0.0.0")
-    port = int(os.getenv("WEB_PORT", "8080"))
+    port = int(os.getenv("PORT") or os.getenv("WEB_PORT") or "8080")
     uvicorn.run(app, host=host, port=port, log_level="info")
