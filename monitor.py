@@ -1,8 +1,9 @@
 import asyncio
 import hashlib
 import html
+import os
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -60,10 +61,6 @@ def format_channel_post(
 async def fetch_public_channel_posts(
     session: aiohttp.ClientSession, channel_username: str
 ) -> List[Tuple[int, str]]:
-    """
-    Парсить публічну веб-сторінку каналу https://t.me/s/<username>.
-    Коректно обробляє цитати/відповіді (reply) та кастомні емодзі Telegram.
-    """
     url = f"https://t.me/s/{channel_username}"
     headers = {
         "User-Agent": (
@@ -91,7 +88,6 @@ async def fetch_public_channel_posts(
         except ValueError:
             continue
 
-        # Видаляємо блок цитованої відповіді (reply), щоб select_one не взяв старий текст замість нового
         for reply_block in msg_div.select(".tgme_widget_message_reply"):
             reply_block.decompose()
 
@@ -102,8 +98,7 @@ async def fetch_public_channel_posts(
         for br in text_div.find_all("br"):
             br.replace_with("\n")
         for emoji_img in text_div.find_all("img"):
-            alt = emoji_img.get("alt", "")
-            emoji_img.replace_with(alt)
+            emoji_img.replace_with(emoji_img.get("alt", ""))
         for tg_emoji in text_div.find_all("tg-emoji"):
             tg_emoji.replace_with(tg_emoji.get_text())
 
@@ -128,6 +123,139 @@ async def publish_text_to_channel(
         parse_mode=parse_mode if parse_mode in ("HTML", "Markdown") else None,
         disable_web_page_preview=True,
     )
+
+
+def _parse_wanted_regions(region_cfg: str) -> List[str]:
+    return [r.strip() for r in region_cfg.split(",") if r.strip()]
+
+
+async def check_air_alerts(
+    session: aiohttp.ClientSession,
+    bot,
+    settings: Dict[str, Any],
+    prev_states: Dict[str, bool],
+    initialized: bool,
+    last_air_alert_post_id: int,
+) -> Tuple[Dict[str, bool], bool, int]:
+    if not settings.get("alerts_enabled", True):
+        return prev_states, initialized, last_air_alert_post_id
+
+    region_cfg = settings.get(
+        "alert_region",
+        "Сарненський район, Рівненський район, Житомирська область",
+    ).strip()
+    all_ukraine = region_cfg.lower() in ("", "вся україна", "all", "*")
+    wanted_list = _parse_wanted_regions(region_cfg)
+    wanted_lower = {r.lower() for r in wanted_list}
+    target_channel = settings["target_channel"].strip()
+
+    alerts_token = os.getenv("ALERTS_IN_UA_TOKEN", "").strip()
+    if alerts_token:
+        try:
+            url = f"https://api.alerts.in.ua/v1/alerts/active.json?token={alerts_token}"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    return prev_states, initialized, last_air_alert_post_id
+                data = await resp.json(content_type=None)
+
+            active_titles: Set[str] = {
+                a.get("location_title", "").strip().lower()
+                for a in data.get("alerts", [])
+                if a.get("location_title")
+            }
+            new_states: Dict[str, bool] = {}
+            for r in wanted_list:
+                is_active = r.lower() in active_titles
+                old_active = prev_states.get(r)
+                if initialized and old_active is not None and is_active != old_active:
+                    tpl = (
+                        settings.get("alert_start_template", "")
+                        if is_active
+                        else settings.get("alert_end_template", "")
+                    )
+                    msg = tpl.replace("{region}", html.escape(r))
+                    await publish_text_to_channel(bot, target_channel, msg, "HTML")
+                    await db.add_log(
+                        "SUCCESS",
+                        "alert",
+                        f"{'Тривога' if is_active else 'Відбій'} ({r}) -> {target_channel}",
+                    )
+                    await asyncio.sleep(0.35)
+                new_states[r] = is_active
+            return new_states, True, last_air_alert_post_id
+        except Exception as exc:
+            await db.add_log("WARN", "alert", f"Помилка alerts.in.ua API: {exc}")
+            return prev_states, initialized, last_air_alert_post_id
+
+    new_states = dict(prev_states)
+    try:
+        async with session.get(
+            "https://ubilling.net.ua/aerialalerts/",
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                for region_name, info in data.get("states", {}).items():
+                    if not all_ukraine and region_name.lower() not in wanted_lower:
+                        continue
+                    is_active = bool(info.get("enabled", False))
+                    old_active = prev_states.get(region_name)
+                    if initialized and old_active is not None and is_active != old_active:
+                        tpl = (
+                            settings.get("alert_start_template", "")
+                            if is_active
+                            else settings.get("alert_end_template", "")
+                        )
+                        msg = tpl.replace("{region}", html.escape(region_name))
+                        await publish_text_to_channel(bot, target_channel, msg, "HTML")
+                        await db.add_log(
+                            "SUCCESS",
+                            "alert",
+                            f"{'Тривога' if is_active else 'Відбій'} ({region_name}) -> {target_channel}",
+                        )
+                        await asyncio.sleep(0.35)
+                    new_states[region_name] = is_active
+    except Exception as exc:
+        await db.add_log("WARN", "alert", f"Помилка перевірки областей: {exc}")
+
+    district_targets = [r for r in wanted_list if "район" in r.lower()]
+    if district_targets:
+        try:
+            posts = await fetch_public_channel_posts(session, "air_alert_ua")
+            if posts:
+                if last_air_alert_post_id == 0:
+                    last_air_alert_post_id = posts[-1][0]
+                else:
+                    for post_id, text in posts:
+                        if post_id <= last_air_alert_post_id:
+                            continue
+                        last_air_alert_post_id = post_id
+                        low = text.lower()
+                        for dist in district_targets:
+                            if dist.lower() not in low:
+                                continue
+                            is_end = "відбій" in low
+                            is_start = "повітряна тривога" in low and not is_end
+                            if is_start or is_end:
+                                tpl = (
+                                    settings.get("alert_start_template", "")
+                                    if is_start
+                                    else settings.get("alert_end_template", "")
+                                )
+                                msg = tpl.replace("{region}", html.escape(dist))
+                                await publish_text_to_channel(
+                                    bot, target_channel, msg, "HTML"
+                                )
+                                await db.add_log(
+                                    "SUCCESS",
+                                    "alert",
+                                    f"{'Тривога' if is_start else 'Відбій'} ({dist}) -> {target_channel}",
+                                )
+                                await asyncio.sleep(0.35)
+        except Exception as exc:
+            await db.add_log("WARN", "alert", f"Помилка перевірки районів: {exc}")
+
+    return new_states, True, last_air_alert_post_id
 
 
 async def _process_posts(
@@ -177,7 +305,6 @@ async def _process_posts(
 
 
 async def scan_recent_posts(get_bot_fn, count: int = 3) -> int:
-    """Ручне сканування останніх N постів по всіх активних джерелах."""
     settings = await db.get_all_settings()
     bot = get_bot_fn()
     target_channel = settings.get("target_channel", "").strip()
@@ -201,6 +328,10 @@ async def scan_recent_posts(get_bot_fn, count: int = 3) -> int:
 
 async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
     await db.add_log("INFO", "monitor", "Фоновий цикл моніторингу запущено")
+    prev_alert_states: Dict[str, bool] = {}
+    alerts_initialized = False
+    last_air_alert_post_id = 0
+
     async with aiohttp.ClientSession() as session:
         while not stop_event.is_set():
             try:
@@ -217,6 +348,19 @@ async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
                     await asyncio.sleep(5)
                     continue
 
+                (
+                    prev_alert_states,
+                    alerts_initialized,
+                    last_air_alert_post_id,
+                ) = await check_air_alerts(
+                    session,
+                    bot,
+                    settings,
+                    prev_alert_states,
+                    alerts_initialized,
+                    last_air_alert_post_id,
+                )
+
                 sources = await db.list_sources()
                 active_sources = [s for s in sources if s["is_active"]]
 
@@ -230,7 +374,6 @@ async def monitor_loop(get_bot_fn, stop_event: asyncio.Event) -> None:
                         if not posts:
                             continue
 
-                        # При першому додаванні джерела беремо 1 найновіший пост, щоб одразу перевірити роботу
                         if last_id == 0:
                             newest_id = posts[-1][0]
                             await db.update_source_last_post(src["id"], newest_id)
