@@ -81,7 +81,7 @@ class WebhookIngestRequest(BaseModel):
     bypass_filters: bool = False
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def index() -> FileResponse:
     return FileResponse(str(STATIC_DIR / "index.html"))
 
